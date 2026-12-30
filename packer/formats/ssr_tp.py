@@ -49,7 +49,7 @@ def entries(stream):
     return out
 
 
-def _scan_member(ss, f, rel, name, off, size, use_trees):
+def _scan_member(ss, f, rel, name, off, size, found, use_trees):
     large = ss.LARGE_LOCK is not None and size >= ss.LARGE_FILE
     if large:
         ss.LARGE_LOCK.acquire()
@@ -57,10 +57,8 @@ def _scan_member(ss, f, rel, name, off, size, use_trees):
         f.seek(off)
         blob = f.read(size)
         if len(blob) != size:
-            return [], set()
-        mfound = []
-        mpairs = ss.unity_shaders(blob, f'/{rel}:{name}', mfound, use_trees)
-        return mfound, mpairs
+            return set()
+        return ss.unity_shaders(blob, f'/{rel}:{name}', found, use_trees)
     finally:
         if large:
             ss.LARGE_LOCK.release()
@@ -72,41 +70,36 @@ def scan(ss, path, rel, head, args, found, trees):
         members = entries(f)
         if members is None:
             return None
+        pairs = set()
         use_trees = trees if not ss.TREES else dict(ss.TREES)
         trees_before = len(use_trees)
-        by_idx = {}
         pending = []
-        for idx, (name, off, size) in enumerate(members):
+        for name, off, size in members:
             if size < len(UNITY_MAGIC):
                 continue
             f.seek(off)
             if f.read(len(UNITY_MAGIC)) != UNITY_MAGIC:
                 continue
             try:
-                by_idx[idx] = _scan_member(ss, f, rel, name, off, size, use_trees)
+                pairs |= _scan_member(ss, f, rel, name, off, size, found, use_trees)
             except unityfs.NoTree:
-                pending.append((idx, name, off, size))
+                pending.append((name, off, size))
         if pending:
             if len(use_trees) == trees_before:
                 return rel, {}, set(), 'defer'
             while pending:
                 next_pending = []
                 progressed = False
-                for idx, name, off, size in pending:
+                for name, off, size in pending:
                     t_before = len(use_trees)
                     try:
-                        by_idx[idx] = _scan_member(ss, f, rel, name, off, size, use_trees)
+                        pairs |= _scan_member(ss, f, rel, name, off, size, found, use_trees)
                         progressed = True
                     except unityfs.NoTree:
                         if len(use_trees) > t_before:
                             progressed = True
-                        next_pending.append((idx, name, off, size))
+                        next_pending.append((name, off, size))
                 if not progressed:
                     return rel, {}, set(), 'defer'
                 pending = next_pending
-    pairs = set()
-    for idx in sorted(by_idx):
-        mfound, mpairs = by_idx[idx]
-        found.extend(mfound)
-        pairs |= mpairs
     return rel, ss.uniq_keys(found), ss.var_pairs(found) | {(a, b, 'prog') for a, b in pairs}, trees

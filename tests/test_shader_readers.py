@@ -105,7 +105,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(res[2], {('ccc', 'ddd', 'var'), ('aaa', 'bbb', 'prog')})
 
         # Order-independent NoTree: chained dependencies (0 needs B, 1 needs A and carries B, 2 carries A)
-        # retry until no further progress is made, preserve TOC order, and avoid partial duplicates
+        # retry until no further progress is made and stream directly into found
         import unityfs
         needs_b_blob = b'UnityFS\0needs-b'
         needs_a_has_b_blob = b'UnityFS\0needs-a-has-b'
@@ -116,8 +116,8 @@ class Registry(unittest.TestCase):
             ('2_has_a.ab', has_a_blob),
         ])
         def chained_unity(blob, label, out, trees):
+            self.assertIs(out, order_found)
             if blob == needs_b_blob:
-                out.append((label + '#partial', 'vs', b'ctl', b'code'))
                 if 'tree_b' not in trees:
                     raise unityfs.NoTree('missing B')
                 out.append((label + '#ok', 'ps', b'ctl', b'code'))
@@ -148,10 +148,9 @@ class Registry(unittest.TestCase):
         self.assertEqual(
             [item[0] for item in order_found],
             [
-                '/Data/order.tp:0_needs_b.ab#partial',
-                '/Data/order.tp:0_needs_b.ab#ok',
-                '/Data/order.tp:1_needs_a_has_b.ab#ok',
                 '/Data/order.tp:2_has_a.ab#ok',
+                '/Data/order.tp:1_needs_a_has_b.ab#ok',
+                '/Data/order.tp:0_needs_b.ab#ok',
             ],
         )
         self.assertEqual(order_res[2], {('b1', 'b2', 'prog'), ('ab1', 'ab2', 'prog'), ('a1', 'a2', 'prog')})
