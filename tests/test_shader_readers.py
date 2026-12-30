@@ -92,6 +92,8 @@ class Registry(unittest.TestCase):
         fake_ss = SimpleNamespace(
             open=lambda p, mode='rb': io.BytesIO(valid),
             TREES={},
+            LARGE_LOCK=None,
+            LARGE_FILE=256 << 20,
             unity_shaders=fake_unity,
             uniq_keys=lambda f: {'k1': f[0]} if f else {},
             var_pairs=lambda f: {('ccc', 'ddd', 'var')},
@@ -102,13 +104,71 @@ class Registry(unittest.TestCase):
         self.assertEqual(res[0], 'Data/test.tp')
         self.assertEqual(res[2], {('ccc', 'ddd', 'var'), ('aaa', 'bbb', 'prog')})
 
-        # NoTree from a UnityFS member defers the archive to the second pass
+        # Order-independent NoTree: chained dependencies (0 needs B, 1 needs A and carries B, 2 carries A)
+        # retry until no further progress is made, preserve TOC order, and avoid partial duplicates
         import unityfs
+        needs_b_blob = b'UnityFS\0needs-b'
+        needs_a_has_b_blob = b'UnityFS\0needs-a-has-b'
+        has_a_blob = b'UnityFS\0carries-a'
+        chained = build_tp([
+            ('0_needs_b.ab', needs_b_blob),
+            ('1_needs_a_has_b.ab', needs_a_has_b_blob),
+            ('2_has_a.ab', has_a_blob),
+        ])
+        def chained_unity(blob, label, out, trees):
+            if blob == needs_b_blob:
+                out.append((label + '#partial', 'vs', b'ctl', b'code'))
+                if 'tree_b' not in trees:
+                    raise unityfs.NoTree('missing B')
+                out.append((label + '#ok', 'ps', b'ctl', b'code'))
+                return {('b1', 'b2')}
+            if blob == needs_a_has_b_blob:
+                if 'tree_a' not in trees:
+                    raise unityfs.NoTree('missing A')
+                trees['tree_b'] = ('dummy-tree-b',)
+                out.append((label + '#ok', 'vs', b'ctl', b'code'))
+                return {('ab1', 'ab2')}
+            trees['tree_a'] = ('dummy-tree-a',)
+            out.append((label + '#ok', 'vs', b'ctl', b'code'))
+            return {('a1', 'a2')}
+        order_found = []
+        order_trees = {}
+        order_ss = SimpleNamespace(
+            open=lambda p, mode='rb': io.BytesIO(chained),
+            TREES={},
+            LARGE_LOCK=None,
+            LARGE_FILE=256 << 20,
+            unity_shaders=chained_unity,
+            uniq_keys=lambda f: {item[0]: item for item in f},
+            var_pairs=lambda f: set(),
+        )
+        order_res = scan(order_ss, '/fake.tp', 'Data/order.tp', chained[:16], ('/fake.tp', 'Data/order.tp'), order_found, order_trees)
+        assert order_res is not None
+        self.assertEqual(order_res[3], {'tree_a': ('dummy-tree-a',), 'tree_b': ('dummy-tree-b',)})
+        self.assertEqual(
+            [item[0] for item in order_found],
+            [
+                '/Data/order.tp:0_needs_b.ab#partial',
+                '/Data/order.tp:0_needs_b.ab#ok',
+                '/Data/order.tp:1_needs_a_has_b.ab#ok',
+                '/Data/order.tp:2_has_a.ab#ok',
+            ],
+        )
+        self.assertEqual(order_res[2], {('b1', 'b2', 'prog'), ('ab1', 'ab2', 'prog'), ('a1', 'a2', 'prog')})
+
+        # NoTree when no member in the archive has the tree defers the archive to the second pass,
+        # and LARGE_LOCK is acquired and released even when NoTree is raised
+        lock_events = []
+        class FakeLock:
+            def acquire(self): lock_events.append('acq')
+            def release(self): lock_events.append('rel')
         def raise_no_tree(blob, label, out, trees):
             raise unityfs.NoTree('missing')
         defer_ss = SimpleNamespace(
             open=lambda p, mode='rb': io.BytesIO(valid),
             TREES={},
+            LARGE_LOCK=FakeLock(),
+            LARGE_FILE=len(unity_blob),
             unity_shaders=raise_no_tree,
             uniq_keys=lambda f: {},
             var_pairs=lambda f: set(),
@@ -117,6 +177,7 @@ class Registry(unittest.TestCase):
             scan(defer_ss, '/fake.tp', 'Data/test.tp', valid[:16], ('/fake.tp', 'Data/test.tp'), [], {}),
             ('Data/test.tp', {}, set(), 'defer'),
         )
+        self.assertEqual(lock_events, ['acq', 'rel'])
 
         # Reject truncated, out-of-bounds, and malformed archives
         self.assertIsNone(entries(io.BytesIO(b'TP\x01\x04\x00\x00')))
