@@ -55,6 +55,78 @@ def samples(r):
 
 
 class Registry(unittest.TestCase):
+    def test_tp_parses_toc_scans_unityfs_and_rejects_invalid(self):
+        import io, struct
+        from types import SimpleNamespace
+        from ssr_tp import entries, scan
+        # Empty valid TP v1 archive (11 bytes)
+        self.assertEqual(entries(io.BytesIO(b'TP\x01' + struct.pack('<II', 4, 0))), [])
+
+        def build_tp(items):
+            toc_body = bytearray()
+            toc_len = 4 + sum(1 + len(n.encode('utf-8')) + 24 for n, _ in items)
+            off = 7 + toc_len
+            payload = bytearray()
+            for name, data in items:
+                nb = name.encode('utf-8')
+                toc_body.append(len(nb))
+                toc_body += nb
+                toc_body += struct.pack('<II', off, len(data)) + bytes(16)
+                payload += data
+                off += len(data)
+            return b'TP\x01' + struct.pack('<II', toc_len, len(items)) + bytes(toc_body) + bytes(payload)
+
+        unity_blob = b'UnityFS\0dummy-bundle-bytes'
+        raw_blob = b'NOTUNITY12345678'
+        valid = build_tp([('a.txt', raw_blob), ('dir/m.ab', unity_blob)])
+        parsed = entries(io.BytesIO(valid))
+        assert parsed is not None
+        self.assertEqual([(n, sz) for n, _, sz in parsed], [('a.txt', len(raw_blob)), ('dir/m.ab', len(unity_blob))])
+
+        # scan invokes unity_shaders only on UnityFS members and forwards legacy pairs
+        seen = []
+        def fake_unity(blob, label, out, trees):
+            seen.append((label, blob))
+            out.append((label + '#S#var0.0', 'vs', b'ctl', b'code'))
+            return {('aaa', 'bbb')}
+        fake_ss = SimpleNamespace(
+            open=lambda p, mode='rb': io.BytesIO(valid),
+            TREES={},
+            unity_shaders=fake_unity,
+            uniq_keys=lambda f: {'k1': f[0]} if f else {},
+            var_pairs=lambda f: {('ccc', 'ddd', 'var')},
+        )
+        res = scan(fake_ss, '/fake.tp', 'Data/test.tp', valid[:16], ('/fake.tp', 'Data/test.tp'), [], {})
+        assert res is not None
+        self.assertEqual(seen, [('/Data/test.tp:dir/m.ab', unity_blob)])
+        self.assertEqual(res[0], 'Data/test.tp')
+        self.assertEqual(res[2], {('ccc', 'ddd', 'var'), ('aaa', 'bbb', 'prog')})
+
+        # NoTree from a UnityFS member defers the archive to the second pass
+        import unityfs
+        def raise_no_tree(blob, label, out, trees):
+            raise unityfs.NoTree('missing')
+        defer_ss = SimpleNamespace(
+            open=lambda p, mode='rb': io.BytesIO(valid),
+            TREES={},
+            unity_shaders=raise_no_tree,
+            uniq_keys=lambda f: {},
+            var_pairs=lambda f: set(),
+        )
+        self.assertEqual(
+            scan(defer_ss, '/fake.tp', 'Data/test.tp', valid[:16], ('/fake.tp', 'Data/test.tp'), [], {}),
+            ('Data/test.tp', {}, set(), 'defer'),
+        )
+
+        # Reject truncated, out-of-bounds, and malformed archives
+        self.assertIsNone(entries(io.BytesIO(b'TP\x01\x04\x00\x00')))
+        self.assertIsNone(entries(io.BytesIO(b'TP\x01' + struct.pack('<II', 3, 0))))
+        self.assertIsNone(entries(io.BytesIO(valid[:-1])))
+        bad_off = bytearray(valid)
+        # point first entry offset into TOC (offset = 0)
+        struct.pack_into('<I', bad_off, 11 + 1 + len(b'a.txt'), 0)
+        self.assertIsNone(entries(io.BytesIO(bytes(bad_off))))
+
     def test_rfx_pairs_unaligned_code_and_rejects_out_of_bounds(self):
         import struct
         from types import SimpleNamespace
@@ -131,7 +203,7 @@ class Registry(unittest.TestCase):
             with self.subTest(r.name):
                 if r.name in SAME: self.assertLessEqual({getattr(ss, n) for n in SAME[r.name]}, {b for _, b in r.magics})
                 if r.name in TAGS: self.assertEqual(r.job, getattr(ss, TAGS[r.name]))
-        self.assertEqual(set(SAME) | set(TAGS) | {'arh', 'linkdata', 'bdt', 'bl', 'tiger', 'p3a', 'heaps', 'snowdrop', 'vbf', 'ycd', 'hvp', 'eabig', 'bnd2_v2', 'nmpl', 'rpf6', 'pkd', 'vc2k', 'rfx', 'telltale', 'idcl'}, {r.name for r in sr.READERS},
+        self.assertEqual(set(SAME) | set(TAGS) | {'arh', 'linkdata', 'bdt', 'bl', 'tiger', 'p3a', 'heaps', 'snowdrop', 'vbf', 'ycd', 'hvp', 'eabig', 'bnd2_v2', 'nmpl', 'rpf6', 'pkd', 'vc2k', 'rfx', 'telltale', 'idcl', 'tp'}, {r.name for r in sr.READERS},
                          'a new reader: add its claim\'s shader_split constant to SAME / TAGS, or its name to the readers without one')
 
     def test_names_asked_of_shader_split_exist(self):
